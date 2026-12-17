@@ -42,7 +42,20 @@ FFMPEG = find_ffmpeg()
 
 MAX_MB = int(os.environ.get("MAX_MB", "400"))          # hard ceiling per file
 JOB_TTL = int(os.environ.get("JOB_TTL", "1800"))       # seconds a file stays downloadable
-TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+def read_token():
+    tok = os.environ.get("TELEGRAM_TOKEN", "").strip()
+    if tok:
+        return tok
+    for p in ("/etc/secrets/telegram_token", str(APP_DIR / "telegram_token")):
+        try:
+            with open(p) as fh:
+                return fh.read().strip()
+        except OSError:
+            continue
+    return ""
+
+
+TOKEN = read_token()
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
 WEBHOOK_SECRET = os.environ.get("TG_SECRET", "").strip() or "vidbot"
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip()
@@ -80,9 +93,12 @@ def human(nbytes):
 
 def friendly_error(raw: str, url: str = "") -> str:
     low = (raw or "").lower()
-    if "sign in to confirm" in low or "not a bot" in low:
-        return ("يوتيوب رافض التحميل من السيرفر (بيطلب تسجيل دخول). "
-                "جرّب تيك توك أو فيسبوك، أو نزّله من YouTube Studio.")
+    is_youtube = "youtube.com" in (url or "").lower() or "youtu.be" in (url or "").lower()
+    yt_msg = ("يوتيوب رافض التحميل من السيرفر (بيطلب تسجيل دخول). "
+              "جرّب تيك توك أو فيسبوك، أو نزّله من YouTube Studio.")
+    if ("sign in to confirm" in low or "not a bot" in low or "player response" in low
+            or (is_youtube and ("extract" in low or "unable" in low or "failed" in low))):
+        return yt_msg
     if "max-filesize" in low or "larger than max" in low:
         return f"الملف أكبر من {MAX_MB} ميجا، مش هقدر أكمله."
     if "private" in low and "video" in low:
@@ -243,6 +259,21 @@ def start_job(job):
 @app.get("/health")
 def health():
     return jsonify(ok=True, bot=bool(TOKEN), url=PUBLIC_URL)
+
+
+@app.get("/bot")
+def bot_status():
+    """Self-check of the Telegram side without ever returning the token."""
+    if not TOKEN:
+        return jsonify(ok=False, error="no token")
+    me = tg("getMe")
+    info = tg("getWebhookInfo")
+    r = info.get("result", {}) or {}
+    return jsonify(ok=bool(me.get("ok")),
+                   username=(me.get("result") or {}).get("username"),
+                   webhook=r.get("url"),
+                   pending=r.get("pending_update_count"),
+                   last_error=r.get("last_error_message"))
 
 
 @app.post("/api/download")
@@ -465,6 +496,8 @@ def tg_deliver(chat_id, job):
         if not res.get("ok"):
             res = tg_file("sendDocument", {"chat_id": chat_id, "caption": title},
                           "document", str(p), p.name)
+    print("deliver", job["id"], job["kind"], size, "ok=" + str(res.get("ok")),
+          res.get("description") or "", flush=True)
     if not res.get("ok"):
         desc = (res.get("description") or "").lower()
         if "too big" in desc or "large" in desc:
@@ -487,6 +520,7 @@ def handle_update(upd):
                              "مثال: https://www.tiktok.com/@user/video/123")
                 return
             job = new_job(url, "mp4")
+            print("incoming", chat_id, url, flush=True)
             kb = {"inline_keyboard": [[
                 {"text": "🎬 فيديو MP4", "callback_data": f"mp4|{job['id']}"},
                 {"text": "🎧 صوت MP3", "callback_data": f"mp3|{job['id']}"},
