@@ -4,7 +4,7 @@ Video downloader for Omar: paste a TikTok / Facebook / YouTube link, get mp4 or 
 
 Two front ends on one process:
   * a web page (/) + JSON API  -> always on
-  * a Telegram bot (webhook or long polling) -> only when TELEGRAM_TOKEN is set
+  * a Telegram bot (webhook or long polling) -> only when a token is present
 
 Engine: yt-dlp + ffmpeg. No AI, no paid API.
 """
@@ -26,6 +26,7 @@ APP_DIR = Path(__file__).resolve().parent
 DL_DIR = Path(os.environ.get("DL_DIR", "/tmp/vidbot"))
 DL_DIR.mkdir(parents=True, exist_ok=True)
 
+
 def find_ffmpeg():
     """ffmpeg from the system, or the static build shipped by imageio-ffmpeg."""
     sys_ff = shutil.which("ffmpeg")
@@ -42,6 +43,12 @@ FFMPEG = find_ffmpeg()
 
 MAX_MB = int(os.environ.get("MAX_MB", "400"))          # hard ceiling per file
 JOB_TTL = int(os.environ.get("JOB_TTL", "1800"))       # seconds a file stays downloadable
+WEBHOOK_SECRET = os.environ.get("TG_SECRET", "").strip() or "vidbot"
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+
+TG_MAX_UPLOAD = 50 * 1024 * 1024   # Telegram bot upload ceiling
+
+
 def read_token():
     tok = os.environ.get("TELEGRAM_TOKEN", "").strip()
     if tok:
@@ -56,16 +63,13 @@ def read_token():
 
 
 TOKEN = read_token()
-PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
-WEBHOOK_SECRET = os.environ.get("TG_SECRET", "").strip() or "vidbot"
-BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip()
-
-TG_MAX_UPLOAD = 50 * 1024 * 1024   # Telegram bot upload ceiling
 
 app = Flask(__name__)
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
+PROBES = {}
+LAST = {"incoming": None, "deliver": None}
 
 
 # --------------------------------------------------------------------------
@@ -83,12 +87,24 @@ def find_url(text: str):
 
 
 def human(nbytes):
-    if nbytes is None:
-        return "?"
+    if not nbytes:
+        return ""
     for unit in ("B", "KB", "MB", "GB"):
         if nbytes < 1024 or unit == "GB":
             return f"{nbytes:.1f} {unit}" if unit != "B" else f"{nbytes} B"
         nbytes /= 1024.0
+
+
+def human_time(sec):
+    try:
+        sec = int(sec)
+    except (TypeError, ValueError):
+        return ""
+    if sec <= 0:
+        return ""
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
 def friendly_error(raw: str, url: str = "") -> str:
@@ -107,13 +123,14 @@ def friendly_error(raw: str, url: str = "") -> str:
         return "الفيديو محتاج تسجيل دخول، مش متاح من غير حساب."
     if "unsupported url" in low or "no suitable" in low:
         return "اللينك ده مش مدعوم. ابعته من تيك توك أو فيسبوك أو يوتيوب."
-    if "unavailable" in low or "404" in low or "removed" in low:
+    if "unavailable" in low or "404" in low or "removed" in low or "does not exist" in low:
         return "الفيديو مش موجود أو اتشال."
     if "timed out" in low or "timeout" in low:
         return "التحميل خد وقت أطول من المسموح. جرّب تاني."
     if "geo" in low and "restrict" in low:
         return "الفيديو مقفول في البلد دي."
-    # fall back to the last meaningful line yt-dlp printed
+    if "unable to extract" in low or "unexpected response" in low:
+        return "الموقع رافض الطلب دلوقتي. جرّب تاني بعد شوية."
     lines = [l.strip() for l in (raw or "").splitlines() if l.strip()]
     tail = lines[-1] if lines else "حصل خطأ غير معروف"
     tail = re.sub(r"^ERROR:\s*", "", tail)
@@ -121,7 +138,7 @@ def friendly_error(raw: str, url: str = "") -> str:
 
 
 def job_public(job):
-    j = {
+    return {
         "id": job["id"],
         "status": job["status"],
         "kind": job["kind"],
@@ -131,7 +148,6 @@ def job_public(job):
         "error": job.get("error") or "",
         "url": f"{PUBLIC_URL}/f/{job['id']}" if job.get("path") else "",
     }
-    return j
 
 
 def new_job(url, kind):
@@ -146,8 +162,11 @@ def new_job(url, kind):
         "error": None,
         "title": None,
         "size": None,
+        "duration": None,
+        "thumb": None,
         "chat_id": None,
         "message_id": None,
+        "on_progress": None,
     }
     with JOBS_LOCK:
         JOBS[jid] = job
@@ -172,35 +191,84 @@ def cleanup_loop():
 # the downloader
 # --------------------------------------------------------------------------
 
-def run_download(job):
-    """Blocking. Runs yt-dlp for one job and fills the job dict in."""
+def ytdlp_base():
+    cmd = ["yt-dlp", "--no-playlist", "--no-warnings", "--restrict-filenames",
+           "--impersonate", "chrome", "--socket-timeout", "20"]
+    if FFMPEG:
+        cmd += ["--ffmpeg-location", FFMPEG]
+    return cmd
+
+
+def probe(url):
+    """Title / duration / size / thumbnail in one quick extraction."""
+    hit = PROBES.get(url)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    cmd = ytdlp_base() + ["-J", "--no-download", url]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        if p.returncode != 0:
+            return None
+        d = json.loads(p.stdout)
+    except Exception:                                          # noqa: BLE001
+        return None
+    size = d.get("filesize") or d.get("filesize_approx")
+    if not size:
+        best = 0
+        for f in d.get("formats") or []:
+            if f.get("ext") == "mp4" and f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none"):
+                best = max(best, f.get("filesize") or f.get("filesize_approx") or 0)
+        size = best or None
+    info = {
+        "title": (d.get("title") or "").strip()[:200],
+        "duration": d.get("duration"),
+        "size": size,
+        "thumb": d.get("thumbnail"),
+        "uploader": d.get("uploader") or d.get("channel") or "",
+    }
+    PROBES[url] = (time.time(), info)
+    return info
+
+
+def run_download(job, on_progress=None):
+    """Blocking. One yt-dlp pass: download, remux only when needed, then report."""
     work = DL_DIR / job["id"]
     work.mkdir(parents=True, exist_ok=True)
     job["status"] = "downloading"
 
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
-        "--no-progress",
-        "--restrict-filenames",
-        "--impersonate", "chrome",
+    cmd = ytdlp_base() + [
+        "--newline",
         "--retries", "3",
+        "--concurrent-fragments", "4",
         "--max-filesize", f"{MAX_MB}M",
-        "--socket-timeout", "20",
+        "--write-info-json",
         "-o", str(work / "media.%(ext)s"),
     ]
-    if FFMPEG:
-        cmd += ["--ffmpeg-location", FFMPEG]
     if job["kind"] == "mp3":
         cmd += ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "192K"]
     else:
-        cmd += ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b", "--merge-output-format", "mp4"]
+        # a single progressive mp4 first: no merge, no re-encode, fastest path
+        cmd += ["-f", "b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/b",
+                "--merge-output-format", "mp4"]
     cmd.append(job["url"])
 
+    tail = []
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
-        out = (proc.stdout or "") + (proc.stderr or "")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1)
+        for line in proc.stdout:
+            tail.append(line)
+            if len(tail) > 60:
+                tail.pop(0)
+            if on_progress:
+                m = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%", line)
+                if m:
+                    try:
+                        on_progress(float(m.group(1)))
+                    except Exception:                          # noqa: BLE001
+                        pass
+        proc.wait(timeout=900)
+        out = "".join(tail)
     except subprocess.TimeoutExpired:
         job["status"] = "error"
         job["error"] = "التحميل خد وقت أطول من المسموح. جرّب تاني."
@@ -210,7 +278,8 @@ def run_download(job):
         job["error"] = f"حصل خطأ: {exc}"
         return job
 
-    files = [p for p in work.iterdir() if p.is_file() and not p.name.endswith(".part")]
+    files = [p for p in work.iterdir()
+             if p.is_file() and not p.name.endswith((".part", ".info.json"))]
     if proc.returncode != 0 or not files:
         job["status"] = "error"
         job["error"] = friendly_error(out, job["url"])
@@ -227,27 +296,34 @@ def run_download(job):
         return job
 
     title = None
-    m = re.search(r"\[download\] Destination: .*", out)
-    try:
-        ti = subprocess.run(
-            ["yt-dlp", "--no-warnings", "--no-playlist", "--skip-download",
-             "--print", "%(title)s", job["url"]],
-            capture_output=True, text=True, timeout=60)
-        title = (ti.stdout or "").strip().splitlines()[0] if ti.stdout.strip() else None
-    except Exception:                                          # noqa: BLE001
-        title = None
-    if not title:
-        title = f.stem
+    info_path = work / "media.info.json"
+    if info_path.exists():
+        try:
+            info = json.loads(info_path.read_text())
+            title = (info.get("title") or "").strip() or None
+            job["duration"] = info.get("duration")
+            job["thumb"] = info.get("thumbnail")
+        except Exception:                                      # noqa: BLE001
+            pass
+        try:
+            info_path.unlink()
+        except OSError:
+            pass
+    for extra in list(work.glob("*.info.json")):
+        try:
+            extra.unlink()
+        except OSError:
+            pass
 
     job["path"] = str(f)
     job["size"] = size
-    job["title"] = title[:200]
+    job["title"] = (title or f.stem)[:200]
     job["status"] = "done"
     return job
 
 
-def start_job(job):
-    t = threading.Thread(target=run_download, args=(job,), daemon=True)
+def start_job(job, on_progress=None):
+    t = threading.Thread(target=run_download, args=(job, on_progress), daemon=True)
     t.start()
     return t
 
@@ -259,6 +335,22 @@ def start_job(job):
 @app.get("/health")
 def health():
     return jsonify(ok=True, bot=bool(TOKEN), url=PUBLIC_URL)
+
+
+@app.get("/bot")
+def bot_status():
+    """Self-check of the Telegram side without ever returning the token."""
+    if not TOKEN:
+        return jsonify(ok=False, error="no token")
+    me = tg("getMe")
+    info = tg("getWebhookInfo")
+    r = info.get("result", {}) or {}
+    return jsonify(ok=bool(me.get("ok")),
+                   username=(me.get("result") or {}).get("username"),
+                   webhook=r.get("url"),
+                   pending=r.get("pending_update_count"),
+                   last_error=r.get("last_error_message"),
+                   last=LAST)
 
 
 @app.post("/api/download")
@@ -429,7 +521,7 @@ def tg_file(method, params, field, path, filename):
     try:
         with open(path, "rb") as fh:
             r = requests.post(f"{TG}/{method}", data=params,
-                              files={field: (filename, fh)}, timeout=600)
+                              files={field: (filename, fh)}, timeout=900)
         return r.json()
     except Exception as exc:                                   # noqa: BLE001
         print("tg file error", method, exc, flush=True)
@@ -455,11 +547,46 @@ def tg_send_text(chat_id, text, reply_markup=None, reply_to=None):
     return tg("sendMessage", **p)
 
 
+def kb_for(job):
+    return {"inline_keyboard": [[
+        {"text": "🎬 فيديو MP4", "callback_data": f"mp4|{job['id']}"},
+        {"text": "🎧 صوت MP3", "callback_data": f"mp3|{job['id']}"},
+    ]]}
+
+
+def card_caption(info, url):
+    bits = []
+    title = info.get("title") or "فيديو"
+    bits.append(f"<b>{escape(title)}</b>")
+    meta = []
+    if info.get("uploader"):
+        meta.append(escape(info["uploader"][:40]))
+    if info.get("duration"):
+        meta.append(human_time(info["duration"]))
+    if info.get("size"):
+        meta.append(human(info["size"]))
+    if meta:
+        bits.append(" · ".join(meta))
+    bits.append("اختار تحمّله إزاي:")
+    return "\n".join(bits)
+
+
+def escape(s):
+    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+WELCOME = (
+    "أهلًا 👋\n"
+    "ابعتلي لينك فيديو من <b>تيك توك</b> أو <b>فيسبوك</b> أو <b>يوتيوب</b> "
+    "وأنا أنزّلهولك <b>فيديو MP4</b> أو <b>صوت MP3</b>.\n\n"
+    "مثال: ابعت اللينك وبس، وبعدها اختار MP4 أو MP3."
+)
+
+
 def tg_deliver(chat_id, job):
     """Send the finished file, or explain why we can't."""
     if job["status"] != "done":
-        tg_send_text(chat_id, job.get("error") or "مقدرتش أحمّل الفيديو ده.")
-        return
+        return job.get("error") or "مقدرتش أحمّل الفيديو ده."
     p = Path(job["path"])
     size = p.stat().st_size
     title = (job.get("title") or "video")[:150]
@@ -470,17 +597,24 @@ def tg_deliver(chat_id, job):
                f"حمّله من هنا: {link}" if link else
                f"الملف حجمه {human(size)}، وتلجرام بيسمح للبوتات بـ٥٠ ميجا بس.")
         tg_send_text(chat_id, txt)
-        return
+        return None
 
     if job["kind"] == "mp3":
         res = tg_file("sendAudio", {"chat_id": chat_id, "title": title}, "audio", str(p), p.name)
     else:
         res = tg_file("sendVideo",
-                      {"chat_id": chat_id, "caption": title, "supports_streaming": "true"},
+                      {"chat_id": chat_id, "caption": escape(title), "parse_mode": "HTML",
+                       "supports_streaming": "true"},
                       "video", str(p), p.name)
         if not res.get("ok"):
-            res = tg_file("sendDocument", {"chat_id": chat_id, "caption": title},
+            res = tg_file("sendDocument", {"chat_id": chat_id, "caption": escape(title),
+                                           "parse_mode": "HTML"},
                           "document", str(p), p.name)
+    print("deliver", job["id"], job["kind"], size, "ok=" + str(res.get("ok")),
+          res.get("description") or "", flush=True)
+    LAST["deliver"] = {"id": job["id"], "kind": job["kind"], "size": size,
+                       "ok": bool(res.get("ok")), "desc": res.get("description"),
+                       "at": time.time()}
     if not res.get("ok"):
         desc = (res.get("description") or "").lower()
         if "too big" in desc or "large" in desc:
@@ -488,6 +622,22 @@ def tg_deliver(chat_id, job):
             tg_send_text(chat_id, f"تلجرام رفض الملف (حجمه {human(size)}). حمّله من هنا: {link}")
         else:
             tg_send_text(chat_id, "تلجرام رفض استلام الملف. جرّب تاني.")
+        return None
+    return None
+
+
+def edit_caption(chat_id, message_id, text, reply_markup=None):
+    p = {"chat_id": chat_id, "message_id": message_id, "caption": text, "parse_mode": "HTML"}
+    if reply_markup:
+        p["reply_markup"] = json.dumps(reply_markup)
+    r = tg("editMessageCaption", **p)
+    if not r.get("ok"):
+        # message may have been sent as text, not photo
+        p2 = {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "HTML"}
+        if reply_markup:
+            p2["reply_markup"] = json.dumps(reply_markup)
+        r = tg("editMessageText", **p2)
+    return r
 
 
 def handle_update(upd):
@@ -497,22 +647,37 @@ def handle_update(upd):
             chat_id = msg["chat"]["id"]
             text = msg.get("text") or msg.get("caption") or ""
             url = find_url(text)
-            if not url:
-                tg_send_text(chat_id,
-                             "ابعتلي لينك فيديو من تيك توك أو فيسبوك أو يوتيوب وأنا أنزّلهولك.\n"
-                             "مثال: https://www.tiktok.com/@user/video/123")
+            if text.strip().startswith(("/start", "/help", "/start@")) or not url:
+                tg_send_text(chat_id, WELCOME, reply_markup={"inline_keyboard": []})
                 return
+            LAST["incoming"] = {"chat_id": chat_id, "url": url, "at": time.time()}
+            print("incoming", chat_id, url, flush=True)
+
             job = new_job(url, "mp4")
-            kb = {"inline_keyboard": [[
-                {"text": "🎬 فيديو MP4", "callback_data": f"mp4|{job['id']}"},
-                {"text": "🎧 صوت MP3", "callback_data": f"mp3|{job['id']}"},
-            ]]}
-            tg_send_text(chat_id, "تحب أنزّله فيديو ولا صوت؟", reply_markup=kb)
+            info = probe(url)
+            if not info:
+                tg_send_text(chat_id, "مقدرتش أقرا اللينك ده. اتأكد إنه فيديو عام وشغّال وجرّب تاني.")
+                return
+            job["title"] = info.get("title")
+            job["duration"] = info.get("duration")
+            job["thumb"] = info.get("thumb")
+            caption = card_caption(info, url)
+            sent = None
+            if info.get("thumb"):
+                sent = tg("sendPhoto", chat_id=chat_id, photo=info["thumb"],
+                          caption=caption, parse_mode="HTML",
+                          reply_markup=json.dumps(kb_for(job)))
+            if not sent or not sent.get("ok"):
+                sent = tg_send_text(chat_id, caption, reply_markup=kb_for(job))
+            if sent and sent.get("ok"):
+                job["chat_id"] = chat_id
+                job["message_id"] = sent["result"]["message_id"]
             return
 
         if "callback_query" in upd:
             cb = upd["callback_query"]
             chat_id = cb["message"]["chat"]["id"]
+            message_id = cb["message"]["message_id"]
             data = cb.get("data") or ""
             tg("answerCallbackQuery", callback_query_id=cb["id"])
             if "|" not in data:
@@ -523,12 +688,32 @@ def handle_update(upd):
                 tg_send_text(chat_id, "الطلب ده انتهت مدته، ابعت اللينك تاني.")
                 return
             job["kind"] = "mp3" if kind == "mp3" else "mp4"
-            tg_send_text(chat_id, "بجيب الفيديو... استنى شوية ⏳")
-            start_job(job)
-            for _ in range(600):
-                time.sleep(1)
+            job["chat_id"] = chat_id
+            job["message_id"] = message_id
+            label = "الصوت" if job["kind"] == "mp3" else "الفيديو"
+
+            last = {"t": 0.0, "pct": -1}
+
+            def on_progress(pct):
+                now = time.time()
+                if now - last["t"] < 3.5 or int(pct) == last["pct"]:
+                    return
+                last["t"] = now
+                last["pct"] = int(pct)
+                edit_caption(chat_id, message_id,
+                             f"⏳ بجيب {label}… <b>{int(pct)}%</b>")
+
+            edit_caption(chat_id, message_id, f"⏳ بجيب {label}…")
+            start_job(job, on_progress)
+            for _ in range(900):
+                time.sleep(0.5)
                 if job["status"] in ("done", "error"):
                     break
+
+            if job["status"] == "done":
+                tg("deleteMessage", chat_id=chat_id, message_id=message_id)
+            else:
+                edit_caption(chat_id, message_id, "❌ " + (job.get("error") or "حصل خطأ"))
             tg_deliver(chat_id, job)
             return
     except Exception as exc:                                   # noqa: BLE001
@@ -537,6 +722,9 @@ def handle_update(upd):
 
 @app.post(f"/tg/{WEBHOOK_SECRET}")
 def tg_webhook():
+    sent = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+    if sent and sent != WEBHOOK_SECRET:
+        return Response("forbidden", status=403)
     upd = request.get_json(silent=True) or {}
     uid = upd.get("update_id")
     if uid is not None and not mark_seen(uid):
@@ -580,7 +768,23 @@ def tg_start():
 
 # --------------------------------------------------------------------------
 
+def keepwarm_loop():
+    """Ping ourselves through the public URL so the free instance does not sleep
+    while he is likely to be using it (08:00-02:00 Cairo, = UTC+2)."""
+    if not PUBLIC_URL:
+        return
+    while True:
+        try:
+            hour = int((((time.time() % 86400) // 3600) + 2) % 24)
+            if hour >= 8 or hour < 2:
+                requests.get(f"{PUBLIC_URL}/health", timeout=30)
+        except Exception:                                  # noqa: BLE001
+            pass
+        time.sleep(360)
+
+
 threading.Thread(target=cleanup_loop, daemon=True).start()
+threading.Thread(target=keepwarm_loop, daemon=True).start()
 tg_start()
 
 if __name__ == "__main__":
