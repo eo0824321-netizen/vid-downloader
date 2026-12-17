@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""
+Video downloader for Omar: paste a TikTok / Facebook / YouTube link, get mp4 or mp3.
+
+Two front ends on one process:
+  * a web page (/) + JSON API  -> always on
+  * a Telegram bot (webhook or long polling) -> only when TELEGRAM_TOKEN is set
+
+Engine: yt-dlp + ffmpeg. No AI, no paid API.
+"""
+
+import os
+import re
+import json
+import time
+import uuid
+import shutil
+import threading
+import subprocess
+from pathlib import Path
+
+import requests
+from flask import Flask, request, jsonify, send_file, Response
+
+APP_DIR = Path(__file__).resolve().parent
+DL_DIR = Path(os.environ.get("DL_DIR", "/tmp/vidbot"))
+DL_DIR.mkdir(parents=True, exist_ok=True)
+
+def find_ffmpeg():
+    """ffmpeg from the system, or the static build shipped by imageio-ffmpeg."""
+    sys_ff = shutil.which("ffmpeg")
+    if sys_ff:
+        return sys_ff
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:                                          # noqa: BLE001
+        return ""
+
+
+FFMPEG = find_ffmpeg()
+
+MAX_MB = int(os.environ.get("MAX_MB", "400"))          # hard ceiling per file
+JOB_TTL = int(os.environ.get("JOB_TTL", "1800"))       # seconds a file stays downloadable
+TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+WEBHOOK_SECRET = os.environ.get("TG_SECRET", "").strip() or "vidbot"
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip()
+
+TG_MAX_UPLOAD = 50 * 1024 * 1024   # Telegram bot upload ceiling
+
+app = Flask(__name__)
+
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+
+
+def find_url(text: str):
+    if not text:
+        return None
+    m = URL_RE.search(text)
+    return m.group(0).rstrip(').,،؛') if m else None
+
+
+def human(nbytes):
+    if nbytes is None:
+        return "?"
+    for unit in ("B", "KB", "MB", "GB"):
+        if nbytes < 1024 or unit == "GB":
+            return f"{nbytes:.1f} {unit}" if unit != "B" else f"{nbytes} B"
+        nbytes /= 1024.0
+
+
+def friendly_error(raw: str, url: str = "") -> str:
+    low = (raw or "").lower()
+    if "sign in to confirm" in low or "not a bot" in low:
+        return ("يوتيوب رافض التحميل من السيرفر (بيطلب تسجيل دخول). "
+                "جرّب تيك توك أو فيسبوك، أو نزّله من YouTube Studio.")
+    if "max-filesize" in low or "larger than max" in low:
+        return f"الملف أكبر من {MAX_MB} ميجا، مش هقدر أكمله."
+    if "private" in low and "video" in low:
+        return "الفيديو خاص (Private)، محتاج يكون عام أو متاح باللينك."
+    if "login" in low or "cookies" in low or "authentication" in low:
+        return "الفيديو محتاج تسجيل دخول، مش متاح من غير حساب."
+    if "unsupported url" in low or "no suitable" in low:
+        return "اللينك ده مش مدعوم. ابعته من تيك توك أو فيسبوك أو يوتيوب."
+    if "unavailable" in low or "404" in low or "removed" in low:
+        return "الفيديو مش موجود أو اتشال."
+    if "timed out" in low or "timeout" in low:
+        return "التحميل خد وقت أطول من المسموح. جرّب تاني."
+    if "geo" in low and "restrict" in low:
+        return "الفيديو مقفول في البلد دي."
+    # fall back to the last meaningful line yt-dlp printed
+    lines = [l.strip() for l in (raw or "").splitlines() if l.strip()]
+    tail = lines[-1] if lines else "حصل خطأ غير معروف"
+    tail = re.sub(r"^ERROR:\s*", "", tail)
+    return f"مقدرتش أحمّله: {tail[:220]}"
+
+
+def job_public(job):
+    j = {
+        "id": job["id"],
+        "status": job["status"],
+        "kind": job["kind"],
+        "title": job.get("title") or "",
+        "size": job.get("size"),
+        "size_text": human(job.get("size")) if job.get("size") else "",
+        "error": job.get("error") or "",
+        "url": f"{PUBLIC_URL}/f/{job['id']}" if job.get("path") else "",
+    }
+    return j
+
+
+def new_job(url, kind):
+    jid = uuid.uuid4().hex[:12]
+    job = {
+        "id": jid,
+        "url": url,
+        "kind": kind,
+        "status": "queued",
+        "created": time.time(),
+        "path": None,
+        "error": None,
+        "title": None,
+        "size": None,
+        "chat_id": None,
+        "message_id": None,
+    }
+    with JOBS_LOCK:
+        JOBS[jid] = job
+    return job
+
+
+def cleanup_loop():
+    while True:
+        time.sleep(120)
+        now = time.time()
+        dead = []
+        with JOBS_LOCK:
+            for jid, job in list(JOBS.items()):
+                if now - job["created"] > JOB_TTL:
+                    dead.append((jid, job))
+                    JOBS.pop(jid, None)
+        for jid, job in dead:
+            shutil.rmtree(DL_DIR / jid, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# the downloader
+# --------------------------------------------------------------------------
+
+def run_download(job):
+    """Blocking. Runs yt-dlp for one job and fills the job dict in."""
+    work = DL_DIR / job["id"]
+    work.mkdir(parents=True, exist_ok=True)
+    job["status"] = "downloading"
+
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--no-progress",
+        "--restrict-filenames",
+        "--impersonate", "chrome",
+        "--retries", "3",
+        "--max-filesize", f"{MAX_MB}M",
+        "--socket-timeout", "20",
+        "-o", str(work / "media.%(ext)s"),
+    ]
+    if FFMPEG:
+        cmd += ["--ffmpeg-location", FFMPEG]
+    if job["kind"] == "mp3":
+        cmd += ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "192K"]
+    else:
+        cmd += ["-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b", "--merge-output-format", "mp4"]
+    cmd.append(job["url"])
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        out = (proc.stdout or "") + (proc.stderr or "")
+    except subprocess.TimeoutExpired:
+        job["status"] = "error"
+        job["error"] = "التحميل خد وقت أطول من المسموح. جرّب تاني."
+        return job
+    except Exception as exc:                                   # noqa: BLE001
+        job["status"] = "error"
+        job["error"] = f"حصل خطأ: {exc}"
+        return job
+
+    files = [p for p in work.iterdir() if p.is_file() and not p.name.endswith(".part")]
+    if proc.returncode != 0 or not files:
+        job["status"] = "error"
+        job["error"] = friendly_error(out, job["url"])
+        shutil.rmtree(work, ignore_errors=True)
+        return job
+
+    files.sort(key=lambda p: p.stat().st_size, reverse=True)
+    f = files[0]
+    size = f.stat().st_size
+    if size > MAX_MB * 1024 * 1024:
+        job["status"] = "error"
+        job["error"] = f"الملف أكبر من {MAX_MB} ميجا، مش هقدر أكمله."
+        shutil.rmtree(work, ignore_errors=True)
+        return job
+
+    title = None
+    m = re.search(r"\[download\] Destination: .*", out)
+    try:
+        ti = subprocess.run(
+            ["yt-dlp", "--no-warnings", "--no-playlist", "--skip-download",
+             "--print", "%(title)s", job["url"]],
+            capture_output=True, text=True, timeout=60)
+        title = (ti.stdout or "").strip().splitlines()[0] if ti.stdout.strip() else None
+    except Exception:                                          # noqa: BLE001
+        title = None
+    if not title:
+        title = f.stem
+
+    job["path"] = str(f)
+    job["size"] = size
+    job["title"] = title[:200]
+    job["status"] = "done"
+    return job
+
+
+def start_job(job):
+    t = threading.Thread(target=run_download, args=(job,), daemon=True)
+    t.start()
+    return t
+
+
+# --------------------------------------------------------------------------
+# web: API + page
+# --------------------------------------------------------------------------
+
+@app.get("/health")
+def health():
+    return jsonify(ok=True, bot=bool(TOKEN), url=PUBLIC_URL)
+
+
+@app.post("/api/download")
+def api_download():
+    data = request.get_json(silent=True) or request.form or {}
+    url = (data.get("url") or "").strip()
+    kind = (data.get("kind") or "mp4").strip().lower()
+    if kind not in ("mp4", "mp3"):
+        kind = "mp4"
+    if not find_url(url):
+        return jsonify(ok=False, error="ابعت لينك صحيح."), 400
+    job = new_job(find_url(url), kind)
+    start_job(job)
+    return jsonify(ok=True, job=job_public(job))
+
+
+@app.get("/api/job/<jid>")
+def api_job(jid):
+    job = JOBS.get(jid)
+    if not job:
+        return jsonify(ok=False, error="مش لاقي الطلب ده."), 404
+    return jsonify(ok=True, job=job_public(job))
+
+
+@app.get("/f/<jid>")
+def serve_file(jid):
+    job = JOBS.get(jid)
+    if not job or not job.get("path") or not Path(job["path"]).exists():
+        return Response("الملف مش موجود أو انتهت مدته.", status=404, mimetype="text/plain")
+    p = Path(job["path"])
+    name = (job.get("title") or "video").strip() or "video"
+    name = re.sub(r"[^\w\-. \u0600-\u06FF]+", "_", name)[:80]
+    ext = p.suffix.lstrip(".") or ("mp3" if job["kind"] == "mp3" else "mp4")
+    return send_file(p, as_attachment=True, download_name=f"{name}.{ext}")
+
+
+@app.get("/")
+def index():
+    return Response(PAGE, mimetype="text/html; charset=utf-8")
+
+
+PAGE = r"""<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>تحميل فيديوهاتي</title>
+<style>
+  :root{--bg:#0a0d14;--card:#121826;--line:#1f2937;--txt:#e8edf7;--dim:#8b98ad;--acc:#3b82f6;--acc2:#22d3ee;--ok:#22c55e;--err:#ef4444}
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1200px 600px at 80% -10%,#16233d 0%,transparent 60%),radial-gradient(900px 500px at 0% 110%,#101a2e 0%,transparent 55%),var(--bg);color:var(--txt);font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+  .wrap{width:100%;max-width:560px}
+  .brand{display:flex;align-items:center;gap:10px;margin-bottom:18px}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--acc2);box-shadow:0 0 14px var(--acc2)}
+  h1{font-size:20px;margin:0;font-weight:700;letter-spacing:.2px}
+  .sub{color:var(--dim);font-size:13px;margin:2px 0 0}
+  .card{background:linear-gradient(180deg,rgba(255,255,255,.04),rgba(255,255,255,.015));border:1px solid var(--line);border-radius:18px;padding:18px;backdrop-filter:blur(8px)}
+  label{display:block;font-size:13px;color:var(--dim);margin:0 0 8px}
+  input[type=url]{width:100%;padding:14px 16px;border-radius:12px;border:1px solid var(--line);background:#0b1120;color:var(--txt);font-size:15px;outline:none;direction:ltr;text-align:left}
+  input[type=url]:focus{border-color:var(--acc)}
+  .seg{display:flex;gap:8px;margin:14px 0}
+  .seg button{flex:1;padding:11px;border-radius:12px;border:1px solid var(--line);background:#0b1120;color:var(--dim);font-size:14px;font-weight:600;cursor:pointer;transition:.15s}
+  .seg button.on{background:linear-gradient(135deg,var(--acc),#2563eb);border-color:transparent;color:#fff}
+  .go{width:100%;padding:15px;border:0;border-radius:12px;background:linear-gradient(135deg,var(--acc2),var(--acc));color:#04121f;font-size:16px;font-weight:800;cursor:pointer}
+  .go:disabled{opacity:.55;cursor:default}
+  .bar{height:6px;border-radius:99px;background:#0b1120;overflow:hidden;margin-top:16px;display:none}
+  .bar i{display:block;height:100%;width:35%;background:linear-gradient(90deg,var(--acc2),var(--acc));animation:slide 1.1s infinite ease-in-out}
+  @keyframes slide{0%{margin-right:-35%}100%{margin-right:100%}}
+  .msg{margin-top:14px;font-size:14px;line-height:1.6;display:none;padding:12px 14px;border-radius:12px}
+  .msg.ok{display:block;background:rgba(34,197,94,.1);border:1px solid rgba(34,197,94,.35)}
+  .msg.err{display:block;background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.35)}
+  .dl{display:none;margin-top:12px;text-align:center;text-decoration:none;padding:14px;border-radius:12px;background:linear-gradient(135deg,#22c55e,#16a34a);color:#04140a;font-weight:800}
+  .foot{margin-top:14px;color:var(--dim);font-size:12px;line-height:1.7}
+  .pills{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .pill{font-size:12px;color:var(--dim);border:1px solid var(--line);border-radius:99px;padding:5px 10px;background:#0b1120}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">
+    <span class="dot"></span>
+    <div>
+      <h1>تحميل فيديوهاتي</h1>
+      <p class="sub">تيك توك · فيسبوك · يوتيوب — mp4 أو mp3</p>
+    </div>
+  </div>
+
+  <div class="card">
+    <label for="u">الصق لينك الفيديو</label>
+    <input id="u" type="url" placeholder="https://www.tiktok.com/@.../video/..." autocomplete="off">
+    <div class="seg">
+      <button id="bmp4" class="on" type="button">فيديو MP4</button>
+      <button id="bmp3" type="button">صوت MP3</button>
+    </div>
+    <button id="go" class="go" type="button">حمّل</button>
+    <div class="bar" id="bar"><i></i></div>
+    <div class="msg" id="msg"></div>
+    <a class="dl" id="dl" href="#">اضغط هنا لحفظ الملف</a>
+    <div class="pills"><span class="pill">مجاني بالكامل</span><span class="pill">بدون تسجيل</span><span class="pill">حتى ٤٠٠ ميجا</span></div>
+  </div>
+
+  <p class="foot">بيشتغل بـ yt-dlp المفتوح المصدر. حمّل بس الفيديوهات اللي ليك أو المسموح بتحميلها.</p>
+</div>
+
+<script>
+let kind = "mp4";
+const $ = id => document.getElementById(id);
+$("bmp4").onclick = () => { kind = "mp4"; $("bmp4").classList.add("on"); $("bmp3").classList.remove("on"); };
+$("bmp3").onclick = () => { kind = "mp3"; $("bmp3").classList.add("on"); $("bmp4").classList.remove("on"); };
+
+function show(cls, text){ const m = $("msg"); m.className = "msg " + cls; m.textContent = text; }
+
+$("go").onclick = async () => {
+  const url = $("u").value.trim();
+  if (!url) { show("err", "الصق اللينك الأول."); return; }
+  $("go").disabled = true; $("bar").style.display = "block"; $("dl").style.display = "none";
+  show("", "");
+  try {
+    const r = await fetch("api/download", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({url, kind})});
+    const d = await r.json();
+    if (!d.ok) { throw new Error(d.error || "حصل خطأ"); }
+    const id = d.job.id;
+    for (let i = 0; i < 400; i++) {
+      await new Promise(res => setTimeout(res, 1500));
+      const s = await (await fetch("api/job/" + id)).json();
+      if (s.job.status === "done") {
+        $("bar").style.display = "none";
+        show("ok", "تم التحميل (" + s.job.size_text + ").");
+        const a = $("dl"); a.href = s.job.url; a.style.display = "block";
+        a.setAttribute("download", "");
+        $("go").disabled = false;
+        return;
+      }
+      if (s.job.status === "error") {
+        $("bar").style.display = "none"; show("err", s.job.error || "حصل خطأ"); $("go").disabled = false; return;
+      }
+    }
+    $("bar").style.display = "none"; show("err", "خد وقت أطول من المتوقع، جرّب تاني."); $("go").disabled = false;
+  } catch (e) {
+    $("bar").style.display = "none"; show("err", e.message || "حصل خطأ"); $("go").disabled = false;
+  }
+};
+</script>
+</body>
+</html>
+"""
+
+
+# --------------------------------------------------------------------------
+# telegram
+# --------------------------------------------------------------------------
+
+TG = f"https://api.telegram.org/bot{TOKEN}"
+SEEN = set()
+SEEN_ORDER = []
+
+
+def tg(method, **params):
+    try:
+        r = requests.post(f"{TG}/{method}", data=params, timeout=30)
+        return r.json()
+    except Exception as exc:                                   # noqa: BLE001
+        print("tg error", method, exc, flush=True)
+        return {"ok": False}
+
+
+def tg_file(method, params, field, path, filename):
+    try:
+        with open(path, "rb") as fh:
+            r = requests.post(f"{TG}/{method}", data=params,
+                              files={field: (filename, fh)}, timeout=600)
+        return r.json()
+    except Exception as exc:                                   # noqa: BLE001
+        print("tg file error", method, exc, flush=True)
+        return {"ok": False}
+
+
+def mark_seen(uid):
+    if uid in SEEN:
+        return False
+    SEEN.add(uid)
+    SEEN_ORDER.append(uid)
+    if len(SEEN_ORDER) > 500:
+        SEEN.discard(SEEN_ORDER.pop(0))
+    return True
+
+
+def tg_send_text(chat_id, text, reply_markup=None, reply_to=None):
+    p = {"chat_id": chat_id, "text": text, "disable_web_page_preview": "true"}
+    if reply_markup:
+        p["reply_markup"] = json.dumps(reply_markup)
+    if reply_to:
+        p["reply_to_message_id"] = reply_to
+    return tg("sendMessage", **p)
+
+
+def tg_deliver(chat_id, job):
+    """Send the finished file, or explain why we can't."""
+    if job["status"] != "done":
+        tg_send_text(chat_id, job.get("error") or "مقدرتش أحمّل الفيديو ده.")
+        return
+    p = Path(job["path"])
+    size = p.stat().st_size
+    title = (job.get("title") or "video")[:150]
+
+    if size > TG_MAX_UPLOAD:
+        link = f"{PUBLIC_URL}/f/{job['id']}" if PUBLIC_URL else ""
+        txt = (f"الملف حجمه {human(size)}، وتلجرام بيسمح للبوتات بـ٥٠ ميجا بس.\n"
+               f"حمّله من هنا: {link}" if link else
+               f"الملف حجمه {human(size)}، وتلجرام بيسمح للبوتات بـ٥٠ ميجا بس.")
+        tg_send_text(chat_id, txt)
+        return
+
+    if job["kind"] == "mp3":
+        res = tg_file("sendAudio", {"chat_id": chat_id, "title": title}, "audio", str(p), p.name)
+    else:
+        res = tg_file("sendVideo",
+                      {"chat_id": chat_id, "caption": title, "supports_streaming": "true"},
+                      "video", str(p), p.name)
+        if not res.get("ok"):
+            res = tg_file("sendDocument", {"chat_id": chat_id, "caption": title},
+                          "document", str(p), p.name)
+    if not res.get("ok"):
+        desc = (res.get("description") or "").lower()
+        if "too big" in desc or "large" in desc:
+            link = f"{PUBLIC_URL}/f/{job['id']}" if PUBLIC_URL else ""
+            tg_send_text(chat_id, f"تلجرام رفض الملف (حجمه {human(size)}). حمّله من هنا: {link}")
+        else:
+            tg_send_text(chat_id, "تلجرام رفض استلام الملف. جرّب تاني.")
+
+
+def handle_update(upd):
+    try:
+        if "message" in upd:
+            msg = upd["message"]
+            chat_id = msg["chat"]["id"]
+            text = msg.get("text") or msg.get("caption") or ""
+            url = find_url(text)
+            if not url:
+                tg_send_text(chat_id,
+                             "ابعتلي لينك فيديو من تيك توك أو فيسبوك أو يوتيوب وأنا أنزّلهولك.\n"
+                             "مثال: https://www.tiktok.com/@user/video/123")
+                return
+            job = new_job(url, "mp4")
+            kb = {"inline_keyboard": [[
+                {"text": "🎬 فيديو MP4", "callback_data": f"mp4|{job['id']}"},
+                {"text": "🎧 صوت MP3", "callback_data": f"mp3|{job['id']}"},
+            ]]}
+            tg_send_text(chat_id, "تحب أنزّله فيديو ولا صوت؟", reply_markup=kb)
+            return
+
+        if "callback_query" in upd:
+            cb = upd["callback_query"]
+            chat_id = cb["message"]["chat"]["id"]
+            data = cb.get("data") or ""
+            tg("answerCallbackQuery", callback_query_id=cb["id"])
+            if "|" not in data:
+                return
+            kind, jid = data.split("|", 1)
+            job = JOBS.get(jid)
+            if not job:
+                tg_send_text(chat_id, "الطلب ده انتهت مدته، ابعت اللينك تاني.")
+                return
+            job["kind"] = "mp3" if kind == "mp3" else "mp4"
+            tg_send_text(chat_id, "بجيب الفيديو... استنى شوية ⏳")
+            start_job(job)
+            for _ in range(600):
+                time.sleep(1)
+                if job["status"] in ("done", "error"):
+                    break
+            tg_deliver(chat_id, job)
+            return
+    except Exception as exc:                                   # noqa: BLE001
+        print("handle_update error", exc, flush=True)
+
+
+@app.post(f"/tg/{WEBHOOK_SECRET}")
+def tg_webhook():
+    upd = request.get_json(silent=True) or {}
+    uid = upd.get("update_id")
+    if uid is not None and not mark_seen(uid):
+        return jsonify(ok=True, dup=True)
+    threading.Thread(target=handle_update, args=(upd,), daemon=True).start()
+    return jsonify(ok=True)
+
+
+def tg_poll_loop():
+    offset = 0
+    print("telegram polling started", flush=True)
+    while True:
+        try:
+            r = requests.get(f"{TG}/getUpdates",
+                             params={"offset": offset, "timeout": 30,
+                                     "allowed_updates": '["message","callback_query"]'},
+                             timeout=60).json()
+            for upd in r.get("result", []):
+                offset = upd["update_id"] + 1
+                if mark_seen(upd["update_id"]):
+                    handle_update(upd)
+        except Exception as exc:                               # noqa: BLE001
+            print("poll error", exc, flush=True)
+            time.sleep(5)
+
+
+def tg_start():
+    if not TOKEN:
+        print("no TELEGRAM_TOKEN: web page only", flush=True)
+        return
+    me = tg("getMe")
+    print("bot:", me.get("result", {}).get("username"), flush=True)
+    if PUBLIC_URL:
+        hook = f"{PUBLIC_URL}/tg/{WEBHOOK_SECRET}"
+        res = tg("setWebhook", url=hook, secret_token=WEBHOOK_SECRET,
+                 allowed_updates=json.dumps(["message", "callback_query"]))
+        print("webhook:", hook, res.get("ok"), res.get("description"), flush=True)
+    else:
+        threading.Thread(target=tg_poll_loop, daemon=True).start()
+
+
+# --------------------------------------------------------------------------
+
+threading.Thread(target=cleanup_loop, daemon=True).start()
+tg_start()
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8000"))
+    app.run(host="0.0.0.0", port=port, threaded=True)

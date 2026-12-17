@@ -1,0 +1,5 @@
+flask==3.0.3
+requests==2.32.3
+yt-dlp==2026.10.21
+curl_cffi>=0.10,<0.17
+imageio-ffmpeg==0.6.0
