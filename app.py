@@ -64,6 +64,23 @@ def read_token():
 
 TOKEN = read_token()
 
+
+def read_secret(name, *paths):
+    v = os.environ.get(name, "").strip()
+    if v:
+        return v
+    for p in paths:
+        try:
+            with open(p) as fh:
+                return fh.read().strip()
+        except OSError:
+            continue
+    return ""
+
+
+GEMINI_KEY = read_secret("GEMINI_API_KEY", "/etc/secrets/gemini_key",
+                         str(APP_DIR / "gemini_key"))
+
 app = Flask(__name__)
 
 JOBS = {}
@@ -353,6 +370,12 @@ def bot_status():
                    last=LAST)
 
 
+@app.get("/pes")
+def pes_status():
+    return jsonify(ok=bool(GEMINI_KEY), model=MODEL["name"], calls=PES["calls"],
+                   error=PES["error"], last=PES["last"], sessions=len(SESSIONS))
+
+
 @app.post("/api/download")
 def api_download():
     data = request.get_json(silent=True) or request.form or {}
@@ -500,6 +523,149 @@ $("go").onclick = async () => {
 
 
 # --------------------------------------------------------------------------
+# PES Mobile squad coach (Gemini free tier, vision)
+# --------------------------------------------------------------------------
+
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash",
+                 "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+MODEL = {"name": None}
+PES = {"last": None, "error": None, "calls": 0}
+SESSIONS = {}
+SESS_LOCK = threading.Lock()
+
+PES_SYSTEM = """أنت مدرب خبير في eFootball PES Mobile (نسخة الموبايل).
+المستخدم بيبعتلك صورة شاشة تشكيلته ويسألك سؤال.
+
+قواعد الرد:
+- اقرأ من الصورة أسماء اللاعبين والتشكيلة والمراكز والتقييمات اللي شايفها فعلاً.
+- رد بالمصري زي ما شاب بيتكلم مع مدرب: بسيط، مباشر، من غير مقدمات ولا كلام منمنم.
+- إبدأ بالتشخيص في سطر واحد، وبعدها نقاط قصيرة: مين يتبدل بمين، التشكيلة الأحسن، وإيه اللي يتغير.
+- إدي أسباب قصيرة (سرعة، عرضيات، وسط، دفاع، تكيز).
+- متخترعش أسماء لاعبين مش موجودة في الصورة. لو الصورة ناقصة أو مش واضحة، قول إيه اللي محتاج تشوفه.
+- لو السؤال مش عن PES، رجّعه للموضوع بلطف.
+- أقصى طول: ١٠ سطور قصيرة."""
+
+
+def pes_session(chat_id):
+    with SESS_LOCK:
+        s = SESSIONS.get(chat_id)
+        today = time.strftime("%Y-%m-%d")
+        if not s or s.get("day") != today:
+            s = {"day": today, "vision": 0, "text": 0, "history": [], "squad": ""}
+            SESSIONS[chat_id] = s
+        return s
+
+
+def gemini(payload, model=None):
+    """One generateContent call. Returns (text, error)."""
+    if not GEMINI_KEY:
+        return None, "no key"
+    models = [model] if model else ([MODEL["name"]] if MODEL["name"] else GEMINI_MODELS)
+    last_err = ""
+    for m in models:
+        url = (f"https://generativelanguage.googleapis.com/v1beta/models/{m}"
+               f":generateContent?key={GEMINI_KEY}")
+        try:
+            r = requests.post(url, json=payload, timeout=90)
+        except Exception as exc:                               # noqa: BLE001
+            return None, f"network: {exc}"
+        if r.status_code == 200:
+            MODEL["name"] = m
+            PES["calls"] += 1
+            try:
+                d = r.json()
+                cand = (d.get("candidates") or [{}])[0]
+                parts = (cand.get("content") or {}).get("parts") or []
+                txt = "".join(p.get("text", "") for p in parts).strip()
+                if txt:
+                    return txt, None
+                last_err = f"empty ({cand.get('finishReason')})"
+            except Exception as exc:                           # noqa: BLE001
+                return None, f"parse: {exc}"
+        elif r.status_code in (400, 404):
+            last_err = f"{r.status_code} {r.text[:160]}"
+            continue                                           # try the next model name
+        else:
+            try:
+                j = r.json()
+                msg = (j.get("error") or {}).get("message") or r.text[:160]
+            except Exception:                                  # noqa: BLE001
+                msg = r.text[:160]
+            return None, f"{r.status_code} {msg}"
+    PES["error"] = last_err
+    return None, last_err
+
+
+def tg_download_file(file_id):
+    """Fetch a Telegram file's bytes (photos are well under the 20 MB cap)."""
+    r = tg("getFile", file_id=file_id)
+    if not r.get("ok"):
+        return None
+    path = r["result"]["file_path"]
+    url = f"https://api.telegram.org/file/bot{TOKEN}/{path}"
+    try:
+        resp = requests.get(url, timeout=90)
+        if resp.status_code == 200:
+            return resp.content
+    except Exception as exc:                                   # noqa: BLE001
+        print("file fetch error", exc, flush=True)
+    return None
+
+
+def pes_answer(chat_id, question, image_bytes=None, mime="image/jpeg"):
+    """Advice for one turn: vision when there is a new screenshot, else chat."""
+    s = pes_session(chat_id)
+    if image_bytes:
+        if s["vision"] >= 12:
+            return "وصلت حد الصور النهاردة (١٢ صورة). كلمني تاني بكرة وأنا تحت أمرك 🙏"
+        s["vision"] += 1
+    else:
+        if s["text"] >= 40:
+            return "كفاية كلام النهاردة 😅 كلمني تاني بكرة."
+        s["text"] += 1
+
+    contents = []
+    for role, text in s["history"][-8:]:
+        contents.append({"role": role, "parts": [{"text": text}]})
+
+    parts = []
+    if image_bytes:
+        import base64
+        parts.append({"inlineData": {"mimeType": mime,
+                                       "data": base64.b64encode(image_bytes).decode()}})
+        ask = question.strip() or "رأيك في التشكيلة دي؟ إيه اللي أغيره؟"
+        parts.append({"text": ask})
+    else:
+        if s["squad"]:
+            parts.append({"text": "سياق التشكيلة اللي بعتهالي قبل كده:\n" + s["squad"][:1500]})
+        parts.append({"text": question})
+    contents.append({"role": "user", "parts": parts})
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": PES_SYSTEM}]},
+        "contents": contents,
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 900},
+    }
+    txt, err = gemini(payload)
+    if not txt:
+        PES["last"] = {"chat_id": chat_id, "ok": False, "err": err, "at": time.time()}
+        low = (err or "").lower()
+        if "429" in low or "quota" in low or "exhausted" in low:
+            return "الخدمة مشغولة شوية دلوقتي (حد الاستخدام المجاني). جرّب بعد دقيقة 🙏"
+        if "no key" in low:
+            return "المفتاح مش متسطب عندي لسه، قول لأحمد يظبطه."
+        return "حصلت مشكلة وأنا بقرا الصورة. ابعت الصورة تاني 🙏"
+
+    s["history"].append(("user", question or "[صورة تشكيلة]"))
+    s["history"].append(("model", txt))
+    if image_bytes:
+        s["squad"] = txt
+    PES["last"] = {"chat_id": chat_id, "ok": True, "model": MODEL["name"],
+                   "len": len(txt), "at": time.time()}
+    return txt
+
+
+# --------------------------------------------------------------------------
 # telegram
 # --------------------------------------------------------------------------
 
@@ -576,10 +742,11 @@ def escape(s):
 
 
 WELCOME = (
-    "أهلًا 👋\n"
-    "ابعتلي لينك فيديو من <b>تيك توك</b> أو <b>فيسبوك</b> أو <b>يوتيوب</b> "
-    "وأنا أنزّلهولك <b>فيديو MP4</b> أو <b>صوت MP3</b>.\n\n"
-    "مثال: ابعت اللينك وبس، وبعدها اختار MP4 أو MP3."
+    "أهلًا 👋 أنا بوتين في واحد:\n\n"
+    "🎬 <b>تنزيل فيديوهات</b> — ابعت لينك من تيك توك أو فيسبوك أو يوتيوب "
+    "وأنا أرجّعلك الفيديو MP4 أو الصوت MP3.\n\n"
+    "⚽ <b>مدرب PES</b> — ابعت صورة شاشة التشكيلة وأنا أقولك مين يتبدل، "
+    "وأحسن تشكيلة، وإيه اللي يتغير. وبعدها اسألني أي حاجة في نفس الشات."
 )
 
 
@@ -646,32 +813,63 @@ def handle_update(upd):
             msg = upd["message"]
             chat_id = msg["chat"]["id"]
             text = msg.get("text") or msg.get("caption") or ""
-            url = find_url(text)
-            if text.strip().startswith(("/start", "/help", "/start@")) or not url:
-                tg_send_text(chat_id, WELCOME, reply_markup={"inline_keyboard": []})
-                return
-            LAST["incoming"] = {"chat_id": chat_id, "url": url, "at": time.time()}
-            print("incoming", chat_id, url, flush=True)
 
-            job = new_job(url, "mp4")
-            info = probe(url)
-            if not info:
-                tg_send_text(chat_id, "مقدرتش أقرا اللينك ده. اتأكد إنه فيديو عام وشغّال وجرّب تاني.")
+            # --- a squad screenshot: PES advice ---
+            if msg.get("photo"):
+                tg("sendChatAction", chat_id=chat_id, action="typing")
+                file_id = msg["photo"][-1]["file_id"]
+                img = tg_download_file(file_id)
+                if not img:
+                    tg_send_text(chat_id, "مقدرتش أستلم الصورة. ابعتها تاني 🙏")
+                    return
+                question = (msg.get("caption") or "").strip()
+                answer = pes_answer(chat_id, question, img, "image/jpeg")
+                tg_send_text(chat_id, escape(answer)[:3900])
                 return
-            job["title"] = info.get("title")
-            job["duration"] = info.get("duration")
-            job["thumb"] = info.get("thumb")
-            caption = card_caption(info, url)
-            sent = None
-            if info.get("thumb"):
-                sent = tg("sendPhoto", chat_id=chat_id, photo=info["thumb"],
-                          caption=caption, parse_mode="HTML",
-                          reply_markup=json.dumps(kb_for(job)))
-            if not sent or not sent.get("ok"):
-                sent = tg_send_text(chat_id, caption, reply_markup=kb_for(job))
-            if sent and sent.get("ok"):
-                job["chat_id"] = chat_id
-                job["message_id"] = sent["result"]["message_id"]
+
+            url = find_url(text)
+            if text.strip().startswith(("/start", "/help", "/start@")):
+                tg_send_text(chat_id, WELCOME)
+                return
+
+            # --- a link: download ---
+            if url:
+                LAST["incoming"] = {"chat_id": chat_id, "url": url, "at": time.time()}
+                print("incoming", chat_id, url, flush=True)
+
+                job = new_job(url, "mp4")
+                info = probe(url)
+                if not info:
+                    tg_send_text(chat_id, "مقدرتش أقرا اللينك ده. اتأكد إنه فيديو عام وشغّال وجرّب تاني.")
+                    return
+                job["title"] = info.get("title")
+                job["duration"] = info.get("duration")
+                job["thumb"] = info.get("thumb")
+                caption = card_caption(info, url)
+                sent = None
+                if info.get("thumb"):
+                    sent = tg("sendPhoto", chat_id=chat_id, photo=info["thumb"],
+                              caption=caption, parse_mode="HTML",
+                              reply_markup=json.dumps(kb_for(job)))
+                if not sent or not sent.get("ok"):
+                    sent = tg_send_text(chat_id, caption, reply_markup=kb_for(job))
+                if sent and sent.get("ok"):
+                    job["chat_id"] = chat_id
+                    job["message_id"] = sent["result"]["message_id"]
+                return
+
+            # --- plain text: talk to the coach ---
+            if text.strip():
+                s = pes_session(chat_id)
+                if s["history"] or s["squad"]:
+                    tg("sendChatAction", chat_id=chat_id, action="typing")
+                    answer = pes_answer(chat_id, text.strip())
+                    tg_send_text(chat_id, escape(answer)[:3900])
+                else:
+                    tg_send_text(chat_id, WELCOME)
+                return
+
+            tg_send_text(chat_id, WELCOME)
             return
 
         if "callback_query" in upd:
@@ -783,7 +981,17 @@ def keepwarm_loop():
         time.sleep(360)
 
 
+def pes_probe():
+    if not GEMINI_KEY:
+        print("no GEMINI_API_KEY: coach off", flush=True)
+        return
+    txt, err = gemini({"contents": [{"role": "user", "parts": [{"text": "قول تمام وبس"}]}],
+                       "generationConfig": {"maxOutputTokens": 16}})
+    print("gemini model:", MODEL["name"], "err:", err, flush=True)
+
+
 threading.Thread(target=cleanup_loop, daemon=True).start()
+threading.Thread(target=pes_probe, daemon=True).start()
 threading.Thread(target=keepwarm_loop, daemon=True).start()
 tg_start()
 
