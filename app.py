@@ -12,6 +12,7 @@ Engine: yt-dlp + ffmpeg. No AI, no paid API.
 import os
 import re
 import json
+import base64
 import time
 import uuid
 import shutil
@@ -374,6 +375,21 @@ def bot_status():
 def pes_status():
     return jsonify(ok=bool(GEMINI_KEY), model=MODEL["name"], calls=PES["calls"],
                    error=PES["error"], last=PES["last"], sessions=len(SESSIONS))
+
+
+@app.post("/pes/try")
+def pes_try():
+    """Owner-only check of the vision path with a real screenshot."""
+    if request.headers.get("X-Pes-Key") != WEBHOOK_SECRET:
+        return Response("forbidden", status=403)
+    body = request.get_json(silent=True) or {}
+    raw = body.get("image_b64") or ""
+    try:
+        img = base64.b64decode(raw) if raw else b""
+    except Exception:                                          # noqa: BLE001
+        img = b""
+    answer = pes_answer(0, (body.get("q") or "").strip(), img or None)
+    return jsonify(ok=True, model=MODEL["name"], answer=answer)
 
 
 @app.post("/api/download")
